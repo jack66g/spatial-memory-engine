@@ -19,6 +19,7 @@ from typing import Optional
 
 from sme.config import ConsolidationConfig
 from sme.llm import LLMClient
+from sme.modules.identity import IDENTITY_KEY
 from sme.modules.namespaces import NS_KEY
 from sme.utils import cosine_similarity, now
 
@@ -54,6 +55,7 @@ class ConsolidationEngine:
                 if mid in engine.memories
                 and not engine.memories[mid].archived
                 and engine.memories[mid].source != "summary"
+                and IDENTITY_KEY not in engine.memories[mid].metadata
             ]
             if len(members_all) < self.config.min_group_size:
                 continue

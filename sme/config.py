@@ -38,6 +38,7 @@ class RegionConfig:
 
     min_region_size: int = 3
     min_join_cosine: float = 0.70   # join a region when cos(centroid, v) >= this
+    join_threshold_mode: str = "legacy"  # legacy | auto | manual
     split_threshold: int = 48      # members above this may trigger a split
     max_density: float = 120.0     # members / (1 + avg dist to centroid)
     merge_distance: float = 0.12   # centroid distance below which regions may merge
@@ -76,6 +77,7 @@ class RetrievalConfig:
     fusion: str = "minmax"  # weighted | minmax
     keyword_candidates: int = 0  # independent BM25 recall; 0 preserves legacy pool
     min_similarity: float = -1.0  # raw cosine floor; -1 disables rejection
+    similarity_policy: str = "strict"  # strict | exact_identifier
     query_cache_size: int = 128  # bounded query-vector LRU; 0 disables cache
 
 
@@ -174,6 +176,7 @@ class ExtractionConfig:
     enabled: bool = False
     mode: str = "llm"            # llm | rules | off
     store_assistant: bool = False  # AI answers are NOT stored by default
+    identity_mode: str = "legacy"  # legacy | raw | conservative | interactive
     dedup_threshold: float = 0.92  # cosine above this => skip as duplicate
     fallback_rules: bool = True  # fall back to rules when LLM is unconfigured
 
@@ -191,7 +194,8 @@ class FactVersionConfig:
     )
     stale_penalty: float = 0.3      # score multiplier lost by superseded facts
     dedup_threshold: float = 0.92   # cosine for "same fact, repeated statement"
-    correction_threshold: float = 0.72  # cosine for "rephrased correction"
+    correction_threshold: float = -1.0  # -1 selects the legacy provider threshold
+    correction_policy: str = "compatible"  # compatible | verified
 
 
 @dataclass

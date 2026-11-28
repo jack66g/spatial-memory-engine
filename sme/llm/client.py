@@ -62,6 +62,7 @@ class LLMClient:
         messages: list[dict[str, str]],
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        response_format: Optional[dict[str, str]] = None,
     ) -> str:
         """Send a chat completion request and return the assistant text."""
         if not self.configured:
@@ -77,6 +78,8 @@ class LLMClient:
         }
         if self.config.reasoning_effort:
             body["reasoning_effort"] = self.config.reasoning_effort
+        if response_format is not None:
+            body["response_format"] = response_format
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
         elif self.config.max_tokens:

@@ -51,6 +51,10 @@ class WriteContext:
     pending_question: dict | None = None        # qapair capture between turns
     conversation_id: str | None = None
     extra: dict = field(default_factory=dict)   # module scratch space
+    stored_ids: list[str] = field(default_factory=list)
+    reused_ids: list[str] = field(default_factory=list)
+    reason: str | None = None
+    effects: dict = field(default_factory=dict)
 
 
 class WriteStage(Protocol):

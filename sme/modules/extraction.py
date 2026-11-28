@@ -25,6 +25,7 @@ import re
 from typing import Any, Optional
 
 import numpy as np
+from sme.modules.identity import IDENTITY_KEY
 
 from sme.config import ExtractionConfig
 from sme.models import Fact
@@ -217,7 +218,8 @@ class ExtractionEngine:
         return kept
 
     # ------------------------------------------------------------------ #
-    def dedup(self, facts: list[Fact], engine: Any, ns: str | None = None) -> list[Fact]:
+    def dedup(self, facts: list[Fact], engine: Any, ns: str | None = None,
+              reused_ids: list[str] | None = None, metadata: dict | None = None) -> list[Fact]:
         """Embed each fact and drop those too similar to existing memories.
 
         Cosine >= dedup_threshold against any of the top-5 most similar
@@ -233,9 +235,11 @@ class ExtractionEngine:
                 out.append(fact)
                 continue
             vec = engine.embeddings.embed_one(fact.text)
-            sims = self._top_similar(engine, vec, k=5, ns=ns)
-            if sims and sims[0] >= threshold:
+            matches = self._top_matches(engine, vec, k=5, ns=ns, metadata=metadata)
+            if matches and matches[0][1] >= threshold:
                 self.dedup_skipped += 1
+                if reused_ids is not None:
+                    reused_ids.append(matches[0][0])
                 continue
             out.append(fact)
         return out
@@ -244,6 +248,12 @@ class ExtractionEngine:
     def _top_similar(engine: Any, vec: np.ndarray, k: int = 5,
                      ns: str | None = None) -> list[float]:
         """Cosine of the top-k most similar *unarchived* memories (bounded)."""
+        return [score for _, score in ExtractionEngine._top_matches(engine, vec, k, ns)]
+
+    @staticmethod
+    def _top_matches(engine: Any, vec: np.ndarray, k: int = 5,
+                     ns: str | None = None, metadata: dict | None = None) -> list[tuple[str, float]]:
+        """Return the same bounded cosine matches together with real IDs."""
         try:
             regions = engine.space.query_regions(vec, 2)
         except Exception:  # noqa: BLE001 - no regions yet
@@ -259,6 +269,8 @@ class ExtractionEngine:
             m for m in (engine.memories.get(mid) for mid in ids)
             if m is not None and not m.archived and m.embedding is not None
             and m.metadata.get("ns") == ns
+            and IDENTITY_KEY not in m.metadata
+            and (not metadata or engine.factversion._fact_identity_matches(m.metadata, metadata))
         ]
         if not mems:
             return []
@@ -268,8 +280,8 @@ class ExtractionEngine:
         v = vec / max(float(np.linalg.norm(vec)), 1e-12)
         mat = mat / np.clip(np.linalg.norm(mat, axis=1, keepdims=True), 1e-12, None)
         sims = (mat @ v).reshape(-1)
-        sims = np.sort(sims)[::-1][:k]
-        return [float(s) for s in sims if s > 0]
+        order = np.argsort(sims)[::-1][:k]
+        return [(mems[int(i)].id, float(sims[i])) for i in order if sims[i] > 0]
 
     def to_dict(self) -> dict[str, Any]:
         return {

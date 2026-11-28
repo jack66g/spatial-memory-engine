@@ -17,8 +17,9 @@ import re
 import uuid
 from typing import Any, Optional
 
-from sme.models import Fact, SearchHit
+from sme.models import Fact, SearchHit, WriteResult
 from sme.modules.factversion import ADD_BATCH_KEY
+from sme.modules.identity import IDENTITY_KEY, extract_identity
 from sme.modules.namespaces import NS_KEY
 from sme.modules.pipeline import WriteContext, WritePipeline
 from sme.utils import cosine_similarity
@@ -90,15 +91,19 @@ class ExtractionStage:
             # “其实/不对”等语气词，导致纠错句退化为普通事实
             correction = engine.factversion.has_correction_marker(ctx.text)
             for fact in ctx.facts:
-                if correction or (
-                    fact.kind == "fact"
-                    and engine.factversion.has_correction_marker(fact.text)
+                if fact.kind == "fact" and (
+                    correction or ctx.metadata.get("correction_target_id")
+                    or engine.factversion.has_correction_marker(fact.text)
                 ):
                     fact.kind = "correction"
         if not ctx.facts:
             ctx.drop = True
+            ctx.reason = ("assistant_storage_disabled" if ctx.assistant
+                          and not engine.extraction.config.store_assistant else "no_facts")
         else:
-            ctx.facts = engine.extraction.dedup(ctx.facts, engine, ns=ctx.metadata.get(NS_KEY))
+            ctx.facts = engine.extraction.dedup(
+                ctx.facts, engine, ns=ctx.metadata.get(NS_KEY), reused_ids=ctx.reused_ids,
+                metadata=ctx.metadata)
             # opt-in dual write (getattr: not a declared config field, default
             # off => zero behavior drift). LLM extraction rewrites sever the
             # scene->entity context ("为了对付成都春天的雾霾" is lost from the
@@ -132,6 +137,7 @@ class CanonicalStage:
             # is enabled (module 02 must work standalone, without module 01)
             if ctx.assistant and not engine.extraction.config.store_assistant:
                 ctx.drop = True
+                ctx.reason = "assistant_storage_disabled"
             elif (
                 not ctx.assistant
                 and engine.qapair.enabled
@@ -146,12 +152,17 @@ class CanonicalStage:
             if not ctx.assistant and engine.qapair.enabled and _is_question(ctx.text):
                 canonical.append("__question__")
         else:
+            ambiguous_target = bool(ctx.metadata.get("correction_target_id")) and (
+                sum(f.kind != "question" for f in ctx.facts) != 1
+            )
             for fact in ctx.facts:
                 if fact.kind == "question":
                     canonical.append(fact)
-                elif engine.factversion.enabled:
-                    mem, is_new = engine.factversion.resolve(fact, engine, metadata=ctx.metadata)
+                elif engine.factversion.enabled and not ambiguous_target:
+                    mem, is_new = engine.factversion.resolve(
+                        fact, engine, metadata=ctx.metadata, source=ctx.source)
                     if mem is not None and not is_new:
+                        ctx.reused_ids.append(mem.id)
                         continue  # duplicate -> already remembered
                     canonical.append(mem if mem is not None else fact)
                 else:
@@ -186,6 +197,7 @@ class StorageStage:
             elif isinstance(item, Fact):
                 if item.kind == "question":
                     if not engine.qapair.enabled:
+                        ctx.reason = "question_not_stored"
                         continue  # questions only stored when module 02 is on
                     mem = self._store_question(engine, ctx, fact=item)
                 else:
@@ -206,6 +218,7 @@ class StorageStage:
             else:
                 mem = item  # already stored by factversion
             ctx.primary = ctx.primary or mem
+            ctx.stored_ids.append(mem.id)
             self._after_store(engine, ctx, mem)
         self._store_raw(engine, ctx, batch)
         return ctx
@@ -233,7 +246,7 @@ class StorageStage:
                 return  # raw already remembered verbatim
         except Exception:  # noqa: BLE001 - best effort dedup guard
             pass
-        engine.memory_manager.add_memory(
+        memory = engine.memory_manager.add_memory(
             text=raw,
             metadata=self._with_batch(
                 {**ctx.metadata, "kind": "raw"}, batch
@@ -242,6 +255,7 @@ class StorageStage:
             importance=ctx.importance,
             source=ctx.source,
         )
+        ctx.stored_ids.append(memory.id)
 
     def _store_question(self, engine: Any, ctx: WriteContext, fact=None) -> Any:
         text = fact.text if fact is not None else ctx.text
@@ -323,6 +337,7 @@ class AnswerCaptureStage:
             conversation_id=ctx.conversation_id,
             engine=engine,
         )
+        ctx.effects["qapair_saved"] = True
         bridge.pending_questions.pop(scope, None)
 
 
@@ -346,6 +361,7 @@ class V2Bridge:
         return any(
             [
                 e.extraction.enabled,
+                e.config.extraction.identity_mode != "legacy",
                 e.factversion.enabled,
                 e.qapair.enabled,
                 e.factgraph.enabled,
@@ -357,6 +373,12 @@ class V2Bridge:
     def add(self, text: str, metadata=None, tags=None, importance=0.5,
             source="user", link_to=None, link_kind="reference", embedding=None,
             conversation_id=None) -> Optional[Any]:
+        return self.add_result(text, metadata, tags, importance, source, link_to,
+                               link_kind, embedding, conversation_id).memory
+
+    def add_result(self, text: str, metadata=None, tags=None, importance=0.5,
+                   source="user", link_to=None, link_kind="reference", embedding=None,
+                   conversation_id=None) -> WriteResult:
         """Pipeline write. Returns the primary stored memory (or None).
 
         Called by ``engine.add`` only when at least one v2 write-side module
@@ -377,6 +399,29 @@ class V2Bridge:
             assistant=(source == "assistant"),
             conversation_id=conversation_id,
         )
+        mode = e.config.extraction.identity_mode
+        if mode != "legacy":
+            if ctx.assistant and not e.config.extraction.store_assistant:
+                # Preserve independent question/answer capture.
+                ctx.drop = True
+                ctx.reason = "assistant_storage_disabled"
+                if e.qapair.enabled:
+                    AnswerCaptureStage(self).run(e, ctx)
+                return WriteResult("skipped", reason=ctx.reason, effects=ctx.effects)
+            state = extract_identity(text, source, ctx.metadata, mode, e.extraction.llm)
+            clean = {key: value for key, value in ctx.metadata.items()
+                     if key not in {"fact_kind", "fact_subject", "subject_key", "identity_subjects"}}
+            clean[IDENTITY_KEY] = state
+            if conversation_id is not None:
+                clean["conversation_id"] = conversation_id
+            mem = e.memory_manager.add_memory(text=text, metadata=clean, tags=ctx.tags,
+                                              importance=importance, source=source,
+                                              link_to=link_to, link_kind=link_kind, embedding=embedding)
+            effect = {"extraction": state["extraction"]}
+            if mode == "interactive":
+                effect["pending"] = [i for i, fact in enumerate(state["facts"])
+                                     if fact["status"] == "pending"]
+            return WriteResult("stored", memory=mem, memory_ids=[mem.id], effects={"identity": effect})
         # one batch id per add() call: factversion stale propagation marks
         # the whole old statement (sibling fragments + raw) in one shot
         self._current_batch = uuid.uuid4().hex[:12]
@@ -384,7 +429,15 @@ class V2Bridge:
             self._pipeline.run(e, ctx)
         finally:
             self._current_batch = None
-        return ctx.primary
+        stored = list(dict.fromkeys(mid for mid in ctx.stored_ids if mid in e.memories))
+        reused = list(dict.fromkeys(mid for mid in ctx.reused_ids if mid in e.memories))
+        ids = list(dict.fromkeys(stored + reused))
+        primary = ctx.primary or (e.memories[ids[0]] if ids else None)
+        return WriteResult(
+            status="stored" if stored else "reused" if reused else "skipped",
+            memory=primary, reason=None if ids else (ctx.reason or "no_facts"),
+            memory_ids=ids, effects=dict(ctx.effects),
+        )
 
     # ------------------------------------------------------------------ #
     # search path
@@ -431,7 +484,8 @@ class V2Bridge:
             return []
         return e.qapair.answer_hits(pairs, e, query=query)
 
-    def search_post(self, query: Any, hits: list[SearchHit]) -> list[SearchHit]:
+    def search_post(self, query: Any, hits: list[SearchHit], *,
+                    preserve_pool: bool = False) -> list[SearchHit]:
         """Modules 03/04/05/06 after the v1 retrieval pipeline."""
         e = self.engine
         orig_k = getattr(query, "_v2_orig_top_k", None) or query.top_k
@@ -483,7 +537,7 @@ class V2Bridge:
                 hits.sort(key=lambda h: h.score, reverse=True)
             if e.noise.enabled:
                 hits = self._collapse_redundant(hits)
-            return hits[:orig_k]
+            return hits if preserve_pool else hits[:orig_k]
         finally:
             # restore the caller-owned query whatever happens (pool widening
             # was an internal device of search_pre/search_post)

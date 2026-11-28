@@ -31,7 +31,7 @@ Package layout:
 __version__ = "1.3.0"
 
 from sme.config import SMEConfig
-from sme.models import Memory, Region, SearchHit, ScoreBreakdown
+from sme.models import Memory, Region, SearchHit, ScoreBreakdown, WriteResult, MemoryWriteSkippedWarning
 from sme.engine import SpatialMemoryEngine
 
 __all__ = [
@@ -42,4 +42,6 @@ __all__ = [
     "SearchHit",
     "ScoreBreakdown",
     "SpatialMemoryEngine",
+    "WriteResult",
+    "MemoryWriteSkippedWarning",
 ]

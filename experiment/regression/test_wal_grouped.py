@@ -31,7 +31,7 @@ def test_config_items_registered_group_commit():
     # 94 -> 97：新增 maintenance.background/idle_after_s/every_s（空闲期
     # 整理 sleep-time compute，见 tests/test_sleep_maintenance.py）
     # Query prefix, lexical recall budget, raw similarity floor and vector LRU.
-    assert len(ci.ITEMS) == 101
+    assert len(ci.ITEMS) == 107
     sync = ci.ITEM_BY_PATH["persistence.sync_mode"]
     assert sync.kind == "enum"
     assert sync.choices == ("fsync", "grouped")

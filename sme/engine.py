@@ -19,6 +19,7 @@ import os
 import threading
 import time
 import weakref
+import warnings
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Iterable, Optional
@@ -33,14 +34,15 @@ from sme.embedding import build_embedding_provider
 from sme.modules.memory_graph import MemoryGraph
 from sme.llm import LLMClient
 from sme.memory_manager import MemoryManager
-from sme.models import Memory, MemoryStats, RegionStats, SearchHit
+from sme.models import Memory, MemoryStats, RegionStats, SearchHit, WriteResult, MemoryWriteSkippedWarning
 from sme.dynamics.policy import MemoryPolicy
 from sme.retrieval.ranking import MemoryRanker
 from sme.dynamics.reinforcement import EbbinghausReinforcement
 from sme.retrieval import SearchQuery, TwoStageRetriever
 from sme.space import RegionManager, SpatialMemorySpace
 from sme.storage.snapshot import EngineSnapshot
-from sme.utils import logger, now, cosine_similarity
+from sme.utils import logger, now
+from sme.modules.identity import IDENTITY_KEY, confirm_identity
 
 # v2 modules (v2 模块设计) - all disabled by default, no-op when off
 from sme.modules.extraction import ExtractionEngine
@@ -377,6 +379,9 @@ class SpatialMemoryEngine:
         self.compression.compression_count = counters.get("compressions", self.compression.compression_count)
 
     def _recover_wal(self) -> bool:
+        claim_storage = getattr(self, "_service_claim_storage", None)
+        if claim_storage is not None:
+            claim_storage()
         if not self.wal.enabled or not self.wal.has_pending():
             return False
         self.wal.replay(self)
@@ -395,6 +400,12 @@ class SpatialMemoryEngine:
         lower within-topic cosine for short sentences (~0.55-0.9), so the
         threshold relaxes to 0.55 when the default was not overridden.
         """
+        mode = self.config.region.join_threshold_mode
+        if mode == "auto":
+            self.config.region.min_join_cosine = 0.70 if self.embeddings.name == "hashing" else 0.55
+            return
+        if mode == "manual":
+            return
         # only the untouched default is calibrated; an explicit 0.70 written
         # by the user (config file / Web config UI / code) is honored as-is
         if "region.min_join_cosine" in self.config._explicit_keys:
@@ -428,23 +439,59 @@ class SpatialMemoryEngine:
         ns: Optional[str] = None,
         conversation_id: Optional[str] = None,
     ) -> Memory:
+        """Compatibility API. Use add_result() to distinguish skipped writes.
+
+        A legacy placeholder is returned only on skip, accompanied by an
+        explicit warning; its ID never denotes a stored memory.
+        """
+        result = self.add_result(text, metadata, tags, importance, source, link_to,
+                                 link_kind, embedding, ns, conversation_id)
+        if result.memory is not None:
+            return result.memory
+        warnings.warn(
+            f"Memory was not stored ({result.reason}); add() returns a compatibility "
+            "placeholder. Use add_result() and inspect stored/status.",
+            MemoryWriteSkippedWarning, stacklevel=2,
+        )
+        meta = dict(metadata or {})
+        if ns is not None:
+            meta[NS_KEY] = ns
+        return Memory(text=text, metadata=meta, tags=list(tags or []),
+                      source=source, embedding=embedding)
+
+    def add_result(
+        self,
+        text: str,
+        metadata: Optional[dict[str, Any]] = None,
+        tags: Optional[Iterable[str]] = None,
+        importance: float = 0.5,
+        source: str = "user",
+        link_to: Optional[str] = None,
+        link_kind: str = "reference",
+        embedding: Optional[Any] = None,
+        ns: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> WriteResult:
+        """Write once and report real stored/reused IDs or an explicit skip."""
         with self._lock:
             if self.wal.recovery_error:
                 raise WALRecoveryError(self.wal.recovery_error)
             self._touch_write()
             metadata = dict(metadata or {})
+            metadata.pop(IDENTITY_KEY, None)
             if ns is not None:
                 metadata[NS_KEY] = ns
             transaction = self.wal.enabled and (link_to is not None or any(
                 m.enabled for m in (self.extraction, self.factversion, self.qapair,
-                                    self.factgraph, self.profile)))
+                                    self.factgraph, self.profile))
+                or self.config.extraction.identity_mode != "legacy")
             before_modules = copy.deepcopy(self._module_state()) if transaction else None
             edge_count = len(self.graph.edges)
             if transaction:
                 self._wal_dirty = set()
             if self._v2.active():
                 try:
-                    memory = self._v2.add(
+                    result = self._v2.add_result(
                         text=text, metadata=metadata, tags=tags, importance=importance,
                         source=source, link_to=link_to, link_kind=link_kind,
                         embedding=embedding,
@@ -455,14 +502,7 @@ class SpatialMemoryEngine:
                         self.wal.recovery_error = "Uncommitted write transaction; reload before saving or writing"
                         self._wal_dirty = None
                     raise
-                if memory is None:
-                    # nothing worth storing (e.g. bare question, w/o module 02):
-                    # return a lightweight stub so callers can keep linking ids
-                    memory = Memory(
-                        text=text, metadata=dict(metadata or {}),
-                        tags=list(tags or []), source=source,
-                        embedding=embedding,
-                    )
+                memory = result.memory
             else:
                 memory = self.memory_manager.add_memory(
                     text=text,
@@ -474,6 +514,7 @@ class SpatialMemoryEngine:
                     link_kind=link_kind,
                     embedding=embedding,
                 )
+                result = WriteResult("stored", memory=memory, memory_ids=[memory.id])
             if transaction:
                 try:
                     modules = self._module_state()
@@ -488,7 +529,7 @@ class SpatialMemoryEngine:
                         self._record_write(op)
                 finally:
                     self._wal_dirty = None
-            elif memory.id in self.memories:
+            elif memory is not None and memory.id in self.memories:
                 # only real stores enter the WAL - a dropped utterance (v2
                 # pipeline) must never resurrect after a crash
                 self._record_write({
@@ -501,12 +542,12 @@ class SpatialMemoryEngine:
                     "importance": memory.importance,
                     "state": memory.to_dict(include_embedding=embedding is not None),
                 })
-            if memory.id in self.memories:
+            if memory is not None and memory.id in self.memories:
                 self.telemetry.record("add", memory_id=memory.id, text=memory.text[:60])
             else:
-                self.telemetry.record("drop", text=memory.text[:60])
+                self.telemetry.record("drop", text=text[:60], reason=result.reason)
             self._autosave()
-            return memory
+            return result
 
     def add_many(self, texts: list[str], **kwargs) -> list[Memory]:
         with self._lock:
@@ -553,12 +594,42 @@ class SpatialMemoryEngine:
     ) -> Memory:
         with self._lock:
             self._touch_write()
-            self.memory_manager.require(memory_id)
+            old = self.memory_manager.require(memory_id)
+            if metadata is not None:
+                metadata = {key: value for key, value in metadata.items() if key != IDENTITY_KEY}
+            if IDENTITY_KEY in old.metadata:
+                if text is not None and text.strip() != old.text:
+                    raise ValueError("Retained evidence is immutable; store a new message")
+                if metadata is not None:
+                    if metadata.get(NS_KEY, old.metadata.get(NS_KEY)) != old.metadata.get(NS_KEY):
+                        raise ValueError("Cannot change the namespace of retained evidence")
+                    metadata = {**metadata, IDENTITY_KEY: old.metadata[IDENTITY_KEY]}
             with self._mutation(vectors=text is not None):
                 memory = self.memory_manager.update_memory(
                     memory_id, text, metadata, tags, importance, weight, summary
                 )
             self._autosave()
+            return memory
+
+    def confirm_memory_identity(self, memory_id: str, index: int, revision: int,
+                                subject_key: str, confirmed_by: str, *, ns: str | None) -> Memory:
+        """Commit an attribution and its evidence history in one WAL mutation."""
+        with self._lock:
+            memory = self.memory_manager.require(memory_id)
+            if (memory.archived or memory.metadata.get(NS_KEY) != ns
+                    or IDENTITY_KEY not in memory.metadata):
+                raise KeyError(memory_id)
+            if not isinstance(confirmed_by, str) or not confirmed_by.strip() or len(confirmed_by) > 128:
+                raise ValueError("An authenticated host actor identifier is required")
+            state = memory.metadata[IDENTITY_KEY]
+            updated = confirm_identity(state, index, revision, subject_key, confirmed_by)
+            if updated is not state:
+                self._touch_write()
+                with self._mutation():
+                    self.memory_manager.update_memory(memory_id, metadata={
+                        **memory.metadata, IDENTITY_KEY: updated,
+                    })
+                self._autosave()
             return memory
 
     def delete(self, memory_id: str) -> bool:
@@ -635,7 +706,7 @@ class SpatialMemoryEngine:
     def search(
         self,
         query: SearchQuery | str,
-        top_k: int = 10,
+        top_k: int | None = None,
         top_regions: Optional[int] = None,
         metadata_filters: Optional[dict[str, Any]] = None,
         tags: Optional[list[str]] = None,
@@ -651,7 +722,7 @@ class SpatialMemoryEngine:
         if isinstance(query, str):
             query = SearchQuery(
                 text=query,
-                top_k=top_k,
+                top_k=self.config.retrieval.top_k if top_k is None else top_k,
                 top_regions=top_regions,
                 metadata_filters=dict(metadata_filters or {}),
                 tags=tags,
@@ -701,10 +772,12 @@ class SpatialMemoryEngine:
         try:
             self.decay.enabled = self.policy.decay_enabled
             direct = self._v2.search_pre(query, query_vector=query_vector)
-            hits = self.retriever.search(self, query, query_vector=query_vector)
+            hits = self.retriever.search(self, query, query_vector=query_vector, output_k=requested_k)
+            expanded_pool = query.top_k > requested_k and any(h.graph_expanded for h in hits)
             if direct:
                 hits = direct + hits
-            hits = self._v2.search_post(query, hits)  # modules 03/04/05/06
+            hits = self._v2.search_post(query, hits, preserve_pool=(
+                expanded_pool or self.config.retrieval.min_similarity > -1))
             hits = [h for h in hits if self.retriever.visible(self, h.memory, query)]
             if self._rerank_enabled and hits:
                 # module 13: optional cross-encoder precision pass
@@ -714,10 +787,20 @@ class SpatialMemoryEngine:
                     self.reranker = Reranker(self.config.rerank)
                 hits = self.reranker.rerank(query.text, hits)
             hits = self.factversion.prioritize_current(query, hits, self)
-            floor = self.config.retrieval.min_similarity
-            if floor > -1:
-                hits = [h for h in hits if h.memory.embedding is not None
-                        and cosine_similarity(query_vector, h.memory.embedding) >= floor]
+            if self.config.retrieval.min_similarity > -1:
+                hits = [h for h in hits if self.retriever.passes_similarity(query, query_vector, h.memory)]
+            if expanded_pool and requested_k > 1:
+                reserved = min(requested_k - 1, max(1, requested_k // 5))
+                ids = {h.memory.id for h in hits}
+                graph_hits = [h for h in hits if h.graph_expanded and (
+                    not self.factversion.enabled or self.factversion.wants_history(query)
+                    or h.memory.metadata.get("superseded_by") not in ids)]
+                graph_ids = {h.memory.id for h in graph_hits[:reserved]}
+                if graph_ids:
+                    keep_direct = set(list(dict.fromkeys(
+                        h.memory.id for h in hits if h.memory.id not in graph_ids
+                    ))[:requested_k - len(graph_ids)])
+                    hits = [h for h in hits if h.memory.id in graph_ids or h.memory.id in keep_direct]
             hits = hits[:requested_k]
             self.telemetry.search(
                 query.text, requested_k, len(hits), (now() - t0) * 1000.0,
@@ -986,6 +1069,11 @@ class SpatialMemoryEngine:
                     disk_revision, engine_revision,
                 )
         self.config = snapshot.config
+        if ("factversion.correction_policy" not in self.config._explicit_keys
+                and self.config.factversion.correction_threshold == 0.72):
+            # Old snapshots serialized the nominal default, even though the
+            # effective threshold depended on the provider.
+            self.config.factversion.correction_threshold = -1.0
         # re-bind EVERY subsystem config (v1 + v2) to the snapshot config
         # so the restored engine behaves exactly like the saved one
         self.space.config = self.config.region
@@ -1402,7 +1490,7 @@ class SpatialMemoryEngine:
         errors: list[str] = []
         with self._lock:
             cfg = self.config.maintenance  # 等锁期间配置可能已被 load 重绑
-            if (not cfg.background
+            if (self._maint_stop.is_set() or not cfg.background
                     or now() - self._last_write_ts < cfg.idle_after_s):
                 return
             if self.policy.decay_enabled and self.decay.enabled:

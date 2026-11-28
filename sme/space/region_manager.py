@@ -116,6 +116,11 @@ class RegionManager:
         if not regions:
             return RegionStats(count=0)
         sizes = [r.size for r in regions]
+        neighbor_total = 0
+        for edge in space.region_edges.values():
+            neighbor_total += int(edge.source in space.regions)
+            if edge.source != edge.target:
+                neighbor_total += int(edge.target in space.regions)
         stats = RegionStats(
             count=len(regions),
             avg_size=float(np.mean(sizes)),
@@ -124,9 +129,7 @@ class RegionManager:
             min_size=min(sizes),
             avg_radius=float(np.mean([r.radius for r in regions])),
             edge_count=len(space.region_edges),
-            avg_neighbors=float(np.mean([len(self.neighbors_of(space, r.id)) for r in regions]))
-            if regions
-            else 0.0,
+            avg_neighbors=neighbor_total / len(regions),
             split_count=self.split_count,
             merge_count=self.merge_count,
         )

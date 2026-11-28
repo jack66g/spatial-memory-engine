@@ -110,6 +110,11 @@ class MemoryClient:
             importance: float = 0.5, source: str = "user",
             link_to: str | None = None, link_kind: str = "reference",
             ns: str | None = None, conversation_id: str | None = None) -> dict:
+        """Return the server write outcome. Check stored before using id.
+
+        New servers return status=stored/reused/skipped; skips have id=None
+        and a reason. HTTP success alone does not mean a memory was stored.
+        """
         return self._json("POST", "/memories", json={
             "text": text, "metadata": metadata or {}, "tags": tags or [],
             "importance": importance, "source": source,

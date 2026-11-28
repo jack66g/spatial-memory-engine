@@ -3,6 +3,8 @@
 > 新一代 AI 长期记忆系统：空间记忆（Spatial Memory）+ 记忆动力学 + 可解释检索。
 > 零配置即可离线运行，也可以接入任意 OpenAI 兼容的 LLM / Embedding 服务（云端或本地）。
 
+2026-11-28 更新：普通检索参数原地生效，Region 统计只遍历一次邻接边。MCP 协调同端口启动，官方 REST 服务在恢复前取得库与 WAL 的单写者锁。写入结果区分新存入、复用和跳过，另提供可选的助手原文留存、保守提取和交互确认。[本轮验收](docs/助手记忆与六项问题优化验收_2026-11-28.md)记录了 411 项回归通过、4 项离线模型跳过，以及 589 道对照题有序 Top-5 一致的结果。
+
 2026-11-20 更新：大型测试战役（261 任务扫参 + 4 真实数据集交叉验证）→ 28 项 Bug 修复 → 新增跨进程写锁 → 预设扩至 7 个（06 静态检索·UNITED / 07 真模型·语义优先，静态检索实测 3.3~8.4× 提升）。详见 [优化与修复验收](docs/优化与修复验收_2026-11-20.md)，实验资产在 `experiment/`。
 
 ---
@@ -29,7 +31,7 @@ SME 是给 AI 应用用的"长期记忆插件"。它不像传统向量数据库�
 | 可解释检索 | 每条命中带 `breakdown`（semantic/importance/freshness/weight/decay/hit_count/recency/region 八信号） |
 | 中文友好 | 中文 1-2 元 BM25 关键词通道（默认开）+ 文档分条导入（法律/医疗等知识库场景） |
 | 记忆生命周期 | 强化/衰减/融合/压缩可配可关，记忆永不因衰减被删除，归档可恢复 |
-| 全部可关 | 101 项配置 + 7 个预设（聊天助手/知识库动态/知识库静态/具身机器人/全关/静态检索·UNITED/真模型·语义优先） |
+| 全部可关 | 107 项配置 + 7 个预设（聊天助手/知识库动态/知识库静态/具身机器人/全关/静态检索·UNITED/真模型·语义优先） |
 | 多种接入 | Python SDK、REST API（FastAPI）+ 官方 Client、**MCP（智能体原生，一行挂载）**、Web 配置中心（`python -m sme.api` 启动后浏览器打开） |
 | 性能 | WAL 组提交 2557 写/s（1.79x）；ONNX int8 批量嵌入 7.4x；记忆图热路径 O(E)→O(deg) 实测 127-159x；hashing 检索 p50 ~4ms（2k 条） |
 
@@ -70,15 +72,15 @@ pip install -r requirements.txt
 
 ## 5. 配置
 
-### 5.1 三种配置方式（同一套 101 项可调项）
+### 5.1 三种配置方式（同一套 107 项可调项）
 
 | 方式 | 说明 |
 |---|---|
-| **Web 配置中心（推荐）** | `python -m sme.api` 启动服务后浏览器打开 `http://127.0.0.1:8000/`；全部 101 项分组展示、逐项校验、预设一键套用、测试连接；**保存到 `data/sme.config.json`**，引擎热重建立即生效（详见 5.2） |
+| **Web 配置中心（推荐）** | `python -m sme.api` 启动服务后浏览器打开 `http://127.0.0.1:8000/`；全部 107 项分组展示、逐项校验、预设一键套用、测试连接；**保存到 `data/sme.config.json`**，按配置类型原地应用或重建（详见 5.2） |
 | **显式 JSON 文件** | 自己写一个 JSON 配置文件：SDK 用 `SpatialMemoryEngine(config_path="路径")` 显式传入；REST 服务用环境变量 `SME_CONFIG_PATH` 或 `--config` 指定（见 5.4） |
 | **代码方式 `SMEConfig`** | 任意一项都可代码设置（见 5.3） |
 
-> 配置来源只有一套：**代码内置默认**（101 项注册表 `sme/config_items.py`，含每项中文说明）→
+> 配置来源只有一套：**代码内置默认**（107 项注册表 `sme/config_items.py`，含每项中文说明）→
 > 你通过 Web 配置中心修改，保存到 `data/sme.config.json`（`data/` 已被 .gitignore 排除；
 > 需要其他位置时用环境变量 `SME_CONFIG_PATH` 或 `python -m sme.api --config 路径`）。
 > 项目**不再随包分发 `config.json`**，引擎从不自动读取任何打包配置；SDK 直连请用
@@ -96,17 +98,17 @@ python -m sme.api          # 启动 REST 服务（默认 127.0.0.1:8000）
 
 | 功能 | 说明 |
 |---|---|
-| 分组展示 | 全部 101 项按功能分 9 组：模型接入 / 向量 / 检索与排序 / 空间与Region / 记忆动力学 / 存储 / 服务 / 会话层约定 / 扩展模块 |
+| 分组展示 | 全部 107 项按功能分 9 组：模型接入 / 向量 / 检索与排序 / 空间与Region / 记忆动力学 / 存储 / 服务 / 会话层约定 / 扩展模块 |
 | 详情弹窗 | 每项"详情"显示：作用说明全文、当前值/默认值、类型与可选值 |
 | 逐项校验 | 输入非法值当场红字提示（类型/枚举/范围） |
 | 密钥掩码 | API 密钥类项只显示是否已设置（`******`），不回显明文 |
 | 预设一键套用 | 7 个预设：01 聊天助手 / 02 知识库·动态 / 03 知识库·静态 / 04 具身机器人 / 05 全关 / 06 静态检索·UNITED（离线零依赖最优）/ 07 真模型·语义优先（真 embedding 部署最优） |
 | 测试连接 | 配置校验 + 可选真实 ping LLM/embedding（含维度检查），等价原 `--check --ping` |
-| 保存即生效 | 保存后引擎立即以新配置**热重建**，现有记忆自动迁移（export/import 方式）；配置写入 `data/sme.config.json`，保存完关掉页面配置依然生效；改 embedding provider/model/dim 且库内有记忆时会被拒绝（防向量维度错配） |
+| 保存即生效 | 普通检索参数原地生效，结构性变更触发重建并迁移记忆（export/import 方式）；配置写入 `data/sme.config.json`，保存完关掉页面配置依然生效；改 embedding provider/model/dim 且库内有记忆时会被拒绝（防向量维度错配） |
 | 重置为默认 | 一键恢复代码内置默认值（环境变量注入的配置保留） |
 
 配置中心对应的 REST 端点（也可程序化调用）：`GET /config`（全量配置+分组+预设）、
-`PUT /config`（校验+热重建+可选落盘）、`POST /config/preset`、`POST /config/check`、
+`PUT /config`（校验、分类应用、可选落盘）、`POST /config/preset`、`POST /config/check`、
 `POST /config/reset`、`GET /`（配置中心页面）。端点表见 [docs/接入使用.md](docs/接入使用.md) §6.3。
 
 ### 5.3 代码方式设置
@@ -134,7 +136,7 @@ engine = SpatialMemoryEngine(config)         # 或 SpatialMemoryEngine(config_pa
 | `SME_EMBEDDING_PROVIDER` / `MODEL` / `DIM` / `BASE_URL` / `API_KEY` | REST 服务端 embedding 配置（设了 PROVIDER 才读 KEY） |
 | `SME_API_AUTH_TOKEN` | REST 服务 Bearer 鉴权（等价 `api.auth_token`） |
 
-> 101 项配置完整总览（分组、默认值、逐项说明）与 `memory.*` 会话层参数说明见 [docs/接入使用.md](docs/接入使用.md) §3.3。
+> 107 项配置完整总览（分组、默认值、逐项说明）与 `memory.*` 会话层参数说明见 [docs/接入使用.md](docs/接入使用.md) §3.3。
 
 ## 6. 接入 AI：LLM 与 Embedding
 
@@ -313,7 +315,7 @@ while True:
 | `memory.window_rounds`（20） | 注入最近 20 轮对话历史（超 token 预算丢最旧） |
 | `memory.persist_path` | `engine.save(路径)` 的快照位置（留空则不持久化） |
 
-> 区分：`retrieval.top_k`（默认 10）是引擎一次能返回的**候选上限**；
+> 区分：`retrieval.top_k`（默认 10）是省略 `top_k` 时字符串 SDK 查询和 REST 查询的**默认返回条数**；
 > `memory.top_k` 是你要**真正拼进 prompt** 的条数。两者可以不同——
 > 例如 `search(top_k=10)` 多取候选、注入时只留前 6 条。
 
@@ -380,9 +382,9 @@ sdk.close()
 }}}
 ```
 
-- 提供 4 个工具：`remember`（写记忆）/ `recall`（语义检索）/ `reinforce`（命中强化）/ `memory_stats`；`remember`/`recall` 支持可选 `ns` 命名空间（多 agent 共库隔离，不传=全局）
-- 服务未运行时自动拉起（默认 `127.0.0.1:8000`，与 `api.port` 缺省一致，`SME_MCP_PORT` 可改），重启自动恢复快照+WAL
-- 主会话与子智能体共享同一记忆库（REST 服务单写者，无并发写风险）
+- 提供 4 个工具：`remember`（写记忆）/ `recall`（语义检索）/ `reinforce`（命中强化）/ `memory_stats`；`remember`/`recall` 支持可选 `ns` 命名空间（多 agent 共库隔离，不传=全局）。`remember(..., source="assistant")` 显式标记助手来源，默认 `session` 保持兼容；被过滤时不会声称“已记住”
+- 服务未运行时可自动拉起，重启会恢复快照和 WAL。自定义端口时让 `SME_MCP_PORT` 与 REST 服务端口一致；手动托管可设 `SME_MCP_AUTO_START=0`
+- 多个 MCP 进程共用同一个服务。新版官方 REST 拒绝第二个实例同时打开相同库或 WAL；多个 SDK 进程直连同一存储时，由应用负责协调
 - 依赖：`pip install -e ".[mcp]"`（mcp>=2.0）
 
 ## 9. 预设场景（一键套用）
@@ -416,7 +418,7 @@ curl -X POST http://127.0.0.1:8000/config/preset -H "Content-Type: application/j
 | 多用户隔离？ | 写入/检索传 `ns` 参数（`engine.add(..., ns="user_a")` / `engine.search(..., ns="user_a")`） |
 | 性能如何？ | 10k 条写入 ~4s、100k 条加载 ~3s、hashing 检索 p50 ~4ms（2k 条）/ ~22ms（10k 条，实测）；大库（≥256 Region）自动启用 ANN 加速 |
 | 报"embedding 维度不匹配"？ | openai embedding 的模型实际维度与 `embedding.dim` 不一致（如 bge-m3=1024 配了 64），按报错提示改 `embedding.dim` 或换匹配模型；不做静默补齐/截断，详见 [docs/接入使用.md](docs/接入使用.md) Q12 |
-| 改配置何时生效？ | Web 配置中心保存后引擎立即热重建（记忆自动迁移），关掉页面持续有效；改 embedding provider/model/dim 且库内有记忆时会被拒绝，需先导出清空 |
+| 改配置何时生效？ | Web 配置中心保存后，普通检索参数原地生效，结构性变更会重建并迁移记忆，关掉页面持续有效；改 embedding provider/model/dim 且库内有记忆时会被拒绝，需先导出清空 |
 
 ## 11. 评测与实测战绩
 
@@ -426,7 +428,7 @@ curl -X POST http://127.0.0.1:8000/config/preset -H "Content-Type: application/j
 - 规模干扰赛：2000 条无关记忆下 SME 90% 走平，BM25 持续退化至 82.5%
 - Region 消融（只关 Region、其余全留，3 seed × 3 规模全矩阵）：准确率差 0-1pp（噪声内）——抗干扰功在混合检索与记忆动力学；Region 的实测价值是**检索延迟随库增长走平**（60→2060 条 235ms 走平 vs 关闭后 +21% 且线性恶化）
 - 长程赛（同一对话回放 3 遍）：SME 92.5→95% **越用越准**，裸 RAG 92.5→87.5% **越用越糟**——记忆动力学 vs 裸存取的 7.5pp 结构性差异
-- 完整判读（三幕剧）与逐题明细：[lab/战报.md](lab/战报.md)（复现一键可跑）
+- 逐题明细保存在维护者本地战报。仓库内可复测的近期结论见 [最新优化验收](docs/助手记忆与六项问题优化验收_2026-11-28.md)。
 
 ```bash
 python -m sme.benchmark --n-memories 2000                 # 写入/检索压测
@@ -471,8 +473,9 @@ python -m sme.benchmark --n-memories 2000                 # 写入/检索压测
 
 | 文档 | 内容 |
 |---|---|
-| [docs/接入使用.md](docs/接入使用.md) | 完整接入参考：101 项配置、环境变量、Python SDK 全 API、REST 端点表、预设、FAQ |
+| [docs/接入使用.md](docs/接入使用.md) | 完整接入参考：107 项配置、环境变量、Python SDK 全 API、REST 端点表、预设、FAQ |
 | [docs/原理解析.md](docs/原理解析.md) | 程序原理 + 每个文件/函数的作用（函数级解析） |
+| [最新优化验收](docs/助手记忆与六项问题优化验收_2026-11-28.md) | 配置、MCP、Region、检索、纠错和助手身份的复测与边界 |
 | [docs/优化与修复验收_2026-11-20.md](docs/优化与修复验收_2026-11-20.md) | 2026-11-20 测试战役、28 项修复、权重寻优、跨进程锁与新预设的验收记录 |
 | [docs/修改记录.md](docs/修改记录.md) | 代码审查修复/完善/清理 + 修复前后对比数据 |
 
@@ -496,8 +499,9 @@ Apache-2.0（见 [LICENSE](LICENSE)）。
 | `embedding.query_prefix` | 空字符串 | 查询侧模型指令，文档向量不加前缀；仅查询设置，不要求重嵌文档 |
 | `retrieval.keyword_candidates` | 0 | 全库 BM25 独立补充候选，先执行命名空间和元数据过滤 |
 | `retrieval.min_similarity` | -1 | 最终结果原始余弦下限；-1 关闭，不能拿 min-max 排序分替代 |
+| `retrieval.similarity_policy` | strict | 默认按原始余弦过滤；可选 `exact_identifier` 为完整错误码放行 |
 | `retrieval.query_cache_size` | 128 | 查询向量 LRU 上限；0 禁用；不缓存记忆命中结果 |
 
 查询前缀示例（Qwen，需按任务 A/B）：`Instruct: Given a question about a user's memories, retrieve the relevant facts that answer it.\nQuery: `。Python 字符串中的 `\n` 会被 Python 解析为换行；在配置中心输入时应使用实际换行。
 
-实验脚本：`lab/scripts/optimization_experiment.py`；完整结果与边界见 [优化实验报告](lab/results/optimization_2026-10-23.md)。恢复测试包含真实子进程在关键提交边界直接退出，未模拟物理断电。新增事务 WAL 需使用当前版本恢复；已有旧格式 WAL 与快照仍可读取。
+恢复测试包含真实子进程在关键提交边界直接退出，物理断电需另行验证。新增事务 WAL 需使用支持事务格式的版本恢复；已有旧格式 WAL 与快照仍可读取。公开复测入口见 [最新优化验收](docs/助手记忆与六项问题优化验收_2026-11-28.md)。

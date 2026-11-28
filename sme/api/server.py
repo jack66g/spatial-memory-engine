@@ -43,6 +43,7 @@ import os
 import tempfile
 import time
 import threading
+from contextlib import ExitStack, asynccontextmanager
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, UploadFile, File
@@ -71,6 +72,7 @@ from sme.config_items import (
     validate_value,
 )
 from sme.engine import SpatialMemoryEngine
+from sme.modules.identity import IdentityConflict
 from sme.retrieval import SearchQuery
 
 try:
@@ -150,6 +152,14 @@ class SearchRequest(BaseModel):
 class RegionSearchRequest(BaseModel):
     text: str
     top_k: int = 5
+
+
+class IdentityConfirmationRequest(BaseModel):
+    index: int = Field(ge=0)
+    revision: int = Field(ge=0)
+    subject_key: str = Field(min_length=1, max_length=128)
+    confirmed_by: str = Field(min_length=1, max_length=128)
+    ns: Optional[str] = None
 
 
 class ImportRequest(BaseModel):
@@ -259,6 +269,20 @@ def _embedding_identity(config: SMEConfig) -> tuple[str, str, int, int]:
     return (emb.provider, emb.model, emb.dim, emb.mrl_dim)
 
 
+# These values are read from the shared config by the existing components.
+# Changes to tokenization, caches, storage or index geometry still rebuild.
+_LIVE_CONFIG_PATHS = frozenset({
+    "api.auth_token",
+    "retrieval.top_k", "retrieval.top_regions", "retrieval.candidate_window",
+    "retrieval.vector_weight", "retrieval.keyword_weight", "retrieval.metadata_weight",
+    "retrieval.region_dampening", "retrieval.summary_penalty", "retrieval.fusion",
+    "retrieval.keyword_candidates", "retrieval.min_similarity", "retrieval.similarity_policy",
+    "ranking.semantic", "ranking.importance", "ranking.freshness", "ranking.weight",
+    "ranking.decay", "ranking.hit_count", "ranking.recency", "ranking.region",
+    "factversion.correction_threshold", "factversion.correction_policy",
+})
+
+
 # 热重建时需要迁移活态状态的 v2 扩展模块：引擎属性名 -> sidecar 文件名
 _MODULE_SIDECARS: dict[str, str] = {
     "qapair": "qapairs",
@@ -320,6 +344,15 @@ def rebuild_engine_with(
     save/load（快照内嵌旧配置会覆盖新配置）。任何一步失败抛出
     :class:`ConfigApplyError`，旧引擎保持原状、调用方据实返回 ok:false。
     """
+    with old_engine._lock:
+        new_engine = _rebuild_engine_locked(old_engine, new_config)
+        old_engine._maint_stop.set()
+        return new_engine
+
+
+def _rebuild_engine_locked(
+    old_engine: SpatialMemoryEngine, new_config: SMEConfig
+) -> SpatialMemoryEngine:
     # embedding 身份（provider/model/dim）变更时，旧记忆向量与新配置必然不匹配：
     # 空间维度错位要么立刻报错、要么把毒化状态带进检索。这里直接拒绝并给出中文提示。
     if old_engine.memories and (
@@ -441,6 +474,7 @@ def create_app(
     engine: SpatialMemoryEngine,
     config_file: str = "",
     source: str = "defaults",
+    managed_storage: bool = False,
 ) -> FastAPI:
     """Build the FastAPI app.
 
@@ -449,7 +483,17 @@ def create_app(
         config_file: 配置中心读写的配置文件路径；留空用 DEFAULT_CONFIG_FILE。
         source: 配置来源标签："defaults" | "file" | "env"。
     """
-    app = FastAPI(title=APP_TITLE, version=APP_VERSION)
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            if managed_storage:
+                engine._maint_stop.set()
+                with engine._lock:
+                    engine.wal.close()
+
+    app = FastAPI(title=APP_TITLE, version=APP_VERSION, lifespan=lifespan)
     if not config_file:
         config_file = DEFAULT_CONFIG_FILE
 
@@ -494,6 +538,7 @@ def create_app(
         # 所有端点闭包共享 create_app 的 engine 变量（同一 cell），
         # nonlocal 重赋值后既有端点自动指向新引擎。调用方须已持 engine_lock。
         nonlocal engine
+        engine._maint_stop.set()
         engine = new_engine
 
     # Bearer 鉴权：auth_token 非空即启用；健康检查、交互文档与配置页外壳放行。
@@ -502,8 +547,7 @@ def create_app(
 
     @app.middleware("http")
     async def _auth_middleware(request, call_next):
-        with engine_lock:
-            token = getattr(engine.config.api, "auth_token", "") or ""
+        token = engine.config.api.auth_token or ""
         if not token:
             return await call_next(request)
         path = request.url.path
@@ -516,8 +560,9 @@ def create_app(
         return await call_next(request)
 
     @app.get("/health")
-    def health() -> dict:
-        eng = _snapshot()
+    async def health() -> dict:
+        # The published engine pointer remains valid while a replacement builds.
+        eng = engine
         return {"status": "ok", "memories": len(eng.memories)}
 
     # ------------------------- config center -------------------------- #
@@ -551,9 +596,40 @@ def create_app(
             }
         return None
 
+    def _apply_config(parsed: list[tuple[ConfigItem, Any]], save: bool) -> dict:
+        nonlocal current_source
+        with engine_lock:
+            new_dict = engine.config.to_dict()
+            changes = [(item, value) for item, value in parsed
+                       if get_value(new_dict, item) != value]
+            if managed_storage and any(item.path in {"storage.path", "storage.backend",
+                                                     "persistence.wal_path"} for item, _ in changes):
+                return {"ok": False, "errors": {"_global": "请停服后迁移存储路径或后端"}}
+            for item, value in changes:
+                set_value(new_dict, item, value)
+            try:
+                if changes and not all(item.path in _LIVE_CONFIG_PATHS for item, _ in changes):
+                    new_engine = rebuild_engine_with(engine, SMEConfig.from_dict(new_dict))
+                    _swap_engine(new_engine)
+                    if save:
+                        failed = _save_or_error(new_dict)
+                        if failed:
+                            return failed
+                else:
+                    if save:
+                        save_config(config_file, new_dict)
+                    with engine._lock:
+                        for item, value in changes:
+                            section, name = item.path.split(".", 1)
+                            setattr(getattr(engine.config, section), name, value)
+                if save:
+                    current_source = "file"
+            except (ConfigApplyError, OSError, ValueError) as exc:
+                return {"ok": False, "errors": {"_global": str(exc)}}
+        return {"ok": True, "applied": len(changes), "config_file": config_file}
+
     @app.put("/config", response_model=dict)
     def put_config(req: ConfigPutRequest) -> dict:
-        nonlocal current_source
         errors: dict[str, str] = {}
         parsed: list[tuple[ConfigItem, Any]] = []
         for path, raw in (req.values or {}).items():
@@ -583,26 +659,10 @@ def create_app(
             # 空提交（或全部项都是"不修改"）：不重建引擎
             return {"ok": True, "applied": 0, "config_file": config_file}
 
-        # 配置变更全程持锁：export→重建→import→swap→落盘整体原子
-        with engine_lock:
-            new_dict = engine.config.to_dict()
-            for item, value in parsed:
-                set_value(new_dict, item, value)
-            try:
-                new_engine = rebuild_engine_with(engine, SMEConfig.from_dict(new_dict))
-            except ConfigApplyError as exc:
-                return {"ok": False, "errors": {"_global": str(exc)}}
-            _swap_engine(new_engine)
-            if req.save:
-                failed = _save_or_error(new_dict)
-                if failed:
-                    return failed
-                current_source = "file"
-        return {"ok": True, "applied": len(parsed), "config_file": config_file}
+        return _apply_config(parsed, req.save)
 
     @app.post("/config/preset", response_model=dict)
     def apply_preset_endpoint(req: PresetRequest) -> dict:
-        nonlocal current_source
         preset = PRESET_BY_KEY.get(req.key)
         if preset is None:
             raise HTTPException(
@@ -616,21 +676,10 @@ def create_app(
                 errors[path] = error
         if errors:
             return {"ok": False, "errors": errors}
-        # 配置变更全程持锁：export→重建→import→swap→落盘整体原子
-        with engine_lock:
-            new_dict = engine.config.to_dict()
-            for path, value in preset["values"].items():
-                set_value(new_dict, ITEM_BY_PATH[path], value)
-            try:
-                new_engine = rebuild_engine_with(engine, SMEConfig.from_dict(new_dict))
-            except ConfigApplyError as exc:
-                return {"ok": False, "errors": {"_global": str(exc)}}
-            _swap_engine(new_engine)
-            if req.save:
-                failed = _save_or_error(new_dict)
-                if failed:
-                    return failed
-                current_source = "file"
+        result = _apply_config([(ITEM_BY_PATH[path], value)
+                                for path, value in preset["values"].items()], req.save)
+        if not result["ok"]:
+            return result
         return {"ok": True, "applied": list(preset["values"].keys())}
 
     @app.post("/config/check", response_model=dict)
@@ -653,6 +702,10 @@ def create_app(
         config = SMEConfig()
         _apply_env_overrides(config)
         with engine_lock:
+            if managed_storage:
+                config.storage.path = engine.config.storage.path
+                config.storage.backend = engine.config.storage.backend
+                config.persistence.wal_path = engine.config.persistence.wal_path
             try:
                 new_engine = rebuild_engine_with(engine, config)
             except ConfigApplyError as exc:
@@ -666,7 +719,7 @@ def create_app(
     def add_memory(req: AddMemoryRequest) -> dict:
         # 变更型端点持锁执行引擎操作：与配置热替换互斥，写入绝不丢失
         with engine_lock:
-            memory = engine.add(
+            result = engine.add_result(
                 text=req.text,
                 metadata=req.metadata,
                 tags=req.tags,
@@ -679,20 +732,22 @@ def create_app(
                 ns=req.ns,
                 conversation_id=req.conversation_id,
             )
-        return memory.to_dict()
+        return result.to_dict()
 
     @app.post("/memories/batch", response_model=dict)
     def add_batch(req: BatchRequest) -> dict:
-        # route through engine.add so the full write pipeline applies exactly
+        # route through engine.add_result so the full write pipeline applies exactly
         # like engine.add_many (extraction/factversion/qapair are honored)
         with engine_lock:
             eng = engine
             added = 0
+            reused = 0
+            results = []
             committed_ids = []
             for index, item in enumerate(req.memories):
                 try:
                     payload = item.model_dump() if hasattr(item, "model_dump") else item.dict()
-                    mem = eng.add(**payload)
+                    outcome = eng.add_result(**payload)
                 except Exception as exc:
                     # Return the successfully committed prefix, so a client
                     # does not blindly retry the entire batch. The failed
@@ -705,13 +760,18 @@ def create_app(
                     }) from exc
                 # the extraction pipeline may drop the item (extraction noise etc.):
                 # only count memories that actually entered the store
-                if mem.id in eng.memories:
+                results.append(outcome.to_dict(include_memory=False))
+                if outcome.status == "stored":
                     added += 1
-                    committed_ids.append(mem.id)
+                    committed_ids.append(outcome.memory.id)
+                elif outcome.status == "reused":
+                    reused += 1
         return {
             "added": added,
-            "dropped": len(req.memories) - added,
+            "dropped": len(req.memories) - added - reused,
             "total": len(req.memories),
+            "reused": reused,
+            "results": results,
         }
 
     @app.get("/memories/{memory_id}", response_model=dict)
@@ -746,6 +806,21 @@ def create_app(
                 raise HTTPException(status_code=404, detail="memory not found")
         return {"deleted": memory_id}
 
+    @app.post("/memories/{memory_id}/identity/confirm", response_model=dict)
+    def confirm_memory_identity(memory_id: str, req: IdentityConfirmationRequest) -> dict:
+        with engine_lock:
+            try:
+                memory = engine.confirm_memory_identity(
+                    memory_id, req.index, req.revision, req.subject_key, req.confirmed_by, ns=req.ns,
+                )
+            except KeyError as exc:
+                raise HTTPException(404, "Memory or evidence not found") from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except IdentityConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+            return memory.to_dict()
+
     @app.post("/memories/{memory_id}/hit", response_model=dict)
     def hit_memory(memory_id: str) -> dict:
         with engine_lock:
@@ -771,9 +846,11 @@ def create_app(
     # ------------------------- search --------------------------------- #
     @app.post("/memories/search", response_model=dict)
     def search_memories(req: SearchRequest) -> dict:
+        eng = _snapshot()
+        fields_set = req.model_fields_set if hasattr(req, "model_fields_set") else req.__fields_set__
         query = SearchQuery(
             text=req.text,
-            top_k=req.top_k,
+            top_k=req.top_k if "top_k" in fields_set else eng.config.retrieval.top_k,
             top_regions=req.top_regions,
             metadata_filters=req.metadata_filters,
             tags=req.tags,
@@ -783,7 +860,6 @@ def create_app(
             conversation_id=req.conversation_id,
             include_history=req.include_history,
         )
-        eng = _snapshot()
         # W26：ns 透传引擎（引擎内转 metadata_filters["ns"] 过滤）；
         # None 时不加过滤，行为与 v1 完全一致
         hits = eng.search(query, ns=req.ns)
@@ -1102,7 +1178,7 @@ def _restore_snapshot(engine: SpatialMemoryEngine) -> bool:
     return bool(base) and engine.load(base)
 
 
-def _apply_file_overrides(engine: SpatialMemoryEngine, path: str) -> None:
+def _apply_file_overrides(engine: SpatialMemoryEngine, path: str, *, managed_storage: bool = False) -> None:
     """快照恢复后重放配置文件的"显式键"（与内置默认不同的键）。
 
     快照内嵌的配置整体覆盖会吞掉用户在两次启动之间手改的
@@ -1113,7 +1189,7 @@ def _apply_file_overrides(engine: SpatialMemoryEngine, path: str) -> None:
     """
     if not path or not os.path.exists(path):
         return
-    from sme.config_items import ITEMS, defaults_config, get_value, load_config
+    from sme.config_items import ITEMS, defaults_config, get_value, has_value, load_config
 
     file_cfg = load_config(path)
     if not isinstance(file_cfg, dict) or not file_cfg:
@@ -1121,12 +1197,17 @@ def _apply_file_overrides(engine: SpatialMemoryEngine, path: str) -> None:
     defaults = defaults_config()
     empty_library = not engine.memories
     for item in ITEMS:
+        if managed_storage and item.path in {"storage.path", "storage.backend", "persistence.wal_path"}:
+            continue
         try:
             fval = get_value(file_cfg, item)
             dval = get_value(defaults, item)
         except Exception:  # noqa: BLE001 - 单项失败不阻断其余重放
             continue
-        if fval == dval:
+        intentional_default = item.path in _LIVE_CONFIG_PATHS or item.path in {
+            "region.join_threshold_mode", "region.min_join_cosine",
+        }
+        if fval == dval and not (intentional_default and has_value(file_cfg, item)):
             continue
         if not empty_library and item.path.startswith("embedding.") and item.path.split(
             "."
@@ -1140,6 +1221,8 @@ def _apply_file_overrides(engine: SpatialMemoryEngine, path: str) -> None:
             setattr(obj, parts[-1], fval)
         except AttributeError:
             continue
+    if engine.config.region.join_threshold_mode == "auto":
+        engine._calibrate_region_threshold()
 
 
 def _rebind_after_env(engine: SpatialMemoryEngine) -> None:
@@ -1170,6 +1253,8 @@ def _rebind_after_env(engine: SpatialMemoryEngine) -> None:
 
 def resolve_engine(
     explicit_config_path: str = "",
+    *,
+    service_locks: Optional[ExitStack] = None,
 ) -> tuple[SpatialMemoryEngine, str, str]:
     """按优先级解析引擎配置并构建引擎，并恢复既有快照。
 
@@ -1186,13 +1271,37 @@ def resolve_engine(
     env_path = os.environ.get("SME_CONFIG_PATH", "")
     default_file = DEFAULT_CONFIG_FILE if os.path.exists(DEFAULT_CONFIG_FILE) else ""
     path = explicit_config_path or env_path or default_file
+    def restore(engine: SpatialMemoryEngine) -> bool:
+        if service_locks is not None:
+            from sme.storage.xlock import xlock
+            owned: set[str] = set()
+
+            def acquire_storage_paths() -> None:
+                for path in (engine.config.storage.path, engine.wal.path):
+                    if not path:
+                        continue
+                    canonical = os.path.normcase(os.path.realpath(path))
+                    if canonical not in owned:
+                        service_locks.enter_context(xlock(canonical + ".service-owner", timeout=0))
+                        owned.add(canonical)
+
+            acquire_storage_paths()
+            # A legacy snapshot can supply a different WAL path. Claim it
+            # before replay, while the original snapshot path remains owned.
+            engine._service_claim_storage = acquire_storage_paths
+        try:
+            return _restore_snapshot(engine)
+        finally:
+            if service_locks is not None:
+                del engine._service_claim_storage
+
     if path and os.path.exists(path):
         engine = SpatialMemoryEngine(config_path=path)
-        restored = _restore_snapshot(engine)
+        restored = restore(engine)
         if restored:
             # 恢复顺序：配置文件显式键（用户手改的意图，如加 auth_token）
             # → env 覆盖（env 最高）。快照内嵌配置只作底，不再压过手改文件。
-            _apply_file_overrides(engine, path)
+            _apply_file_overrides(engine, path, managed_storage=service_locks is not None)
             _rebind_after_env(engine)
         return engine, path, "file"
 
@@ -1202,10 +1311,10 @@ def resolve_engine(
     # build the engine from the fully-resolved config so the embedding
     # provider / dimension are created consistently from the env values
     engine = SpatialMemoryEngine(config)
-    if _restore_snapshot(engine):
+    if restore(engine):
         # 快照配置生效后重放配置文件显式键与 env 覆盖
         # （embedding 身份在非空库上不覆盖）
-        _apply_file_overrides(engine, config_file)
+        _apply_file_overrides(engine, config_file, managed_storage=service_locks is not None)
         _rebind_after_env(engine)
     return engine, config_file, ("env" if from_env else "defaults")
 
@@ -1241,12 +1350,16 @@ def main() -> None:
     parser.add_argument("--host", default=None, help="监听地址（缺省读配置 api.host，再缺省 127.0.0.1）")
     parser.add_argument("--port", type=int, default=None, help="监听端口（缺省读配置 api.port，再缺省 8000）")
     args = parser.parse_args()
-    engine, config_file, source = resolve_engine(args.config)
-    # 监听地址：显式启动参数 > 配置文件 api.host/api.port > 内置默认
-    host = args.host if args.host is not None else (str(engine.config.api.host) or "127.0.0.1")
-    port = args.port if args.port is not None else int(engine.config.api.port or 8000)
-    app = create_app(engine, config_file=config_file, source=source)
-    uvicorn.run(app, host=host, port=port)
+    from sme.storage.xlock import CrossProcessLockTimeout
+    with ExitStack() as service_locks:
+        try:
+            engine, config_file, source = resolve_engine(args.config, service_locks=service_locks)
+        except CrossProcessLockTimeout as exc:
+            parser.exit(1, f"SME 存储已有运行中的服务：{exc}\n")
+        host = args.host if args.host is not None else (str(engine.config.api.host) or "127.0.0.1")
+        port = args.port if args.port is not None else int(engine.config.api.port or 8000)
+        app = create_app(engine, config_file=config_file, source=source, managed_storage=True)
+        uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":

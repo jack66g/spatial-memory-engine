@@ -69,7 +69,7 @@ def test_hard_exit_does_not_lose_or_repeat_committed_mutation(tmp_path, backend,
     child = subprocess.run([sys.executable,"-B","-c",PROGRAM,c.storage.path,backend,mode,
                             operation,str(expected_file),stage], cwd=tmp_path,
                            env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1",
-                                "PYTHONPATH":str(Path(__file__).resolve().parents[1])},
+                                "PYTHONPATH":str(Path(__file__).resolve().parents[2])},
                            capture_output=True, timeout=30)
     assert child.returncode == 73, child.stderr.decode(errors="replace")
     expected = json.loads(expected_file.read_text(encoding="utf-8"))

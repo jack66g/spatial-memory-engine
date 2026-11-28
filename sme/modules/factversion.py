@@ -26,6 +26,7 @@ import numpy as np
 
 from sme.config import FactVersionConfig
 from sme.models import Fact
+from sme.modules.identity import IDENTITY_KEY
 from sme.utils import now
 
 STALE_TAG = "superseded_by"
@@ -146,7 +147,8 @@ class FactVersion:
         return any(m in text for m in self.config.correct_markers)
 
     # ------------------------------------------------------------------ #
-    def resolve(self, fact: Fact, engine: Any, metadata: Optional[dict] = None) -> tuple[Optional[Any], bool]:
+    def resolve(self, fact: Fact, engine: Any, metadata: Optional[dict] = None,
+                source: str = "user") -> tuple[Optional[Any], bool]:
         """Resolve a fact against existing memories.
 
         Returns (memory_or_None, is_new):
@@ -159,12 +161,31 @@ class FactVersion:
         """
         if not self.enabled:
             return None, True
-        if self.is_correction(fact) or self.has_correction_marker(fact.text):
-            return self._apply_correction(fact, engine, metadata)
-        return self._dedup(fact, engine, (metadata or {}).get("ns"))
+        if (self.is_correction(fact) or self.has_correction_marker(fact.text)
+                or (metadata or {}).get("correction_target_id")):
+            return self._apply_correction(fact, engine, metadata, source=source)
+        return self._dedup(fact, engine, metadata or {})
+
+    @staticmethod
+    def _fact_identity_matches(candidate: dict, incoming: dict, *, verified: bool = False) -> bool:
+        for key in ("subject_key", "fact_key", "fact_scope"):
+            left, right = candidate.get(key), incoming.get(key)
+            if left and right and left != right:
+                return False
+        if verified:
+            return all(incoming.get(key) and incoming[key] == candidate.get(key)
+                       for key in ("subject_key", "fact_key")) and (
+                           incoming.get("fact_scope") == candidate.get("fact_scope"))
+        return True
+
+    @staticmethod
+    def _eligible(mem: Any, ns: Optional[str]) -> bool:
+        return (mem is not None and not mem.archived and mem.metadata.get("ns") == ns
+                and mem.metadata.get("fact_kind") == "fact" and not mem.metadata.get(STALE_TAG))
 
     # ------------------------------------------------------------------ #
-    def _find_matches(self, engine: Any, fact: Fact, ns: Optional[str] = None):
+    def _find_matches(self, engine: Any, fact: Fact, ns: Optional[str] = None,
+                      *, metadata: Optional[dict] = None, verified: bool = False):
         """Return (best_memory, cosine) or (None, 0.0)."""
         vec = engine.embeddings.embed_one(fact.text)
         try:
@@ -179,13 +200,8 @@ class FactVersion:
         best_mem, best_cos = None, 0.0
         for mid in ids:
             mem = engine.memories.get(mid)
-            if mem is None or mem.archived:
-                continue
-            if mem.metadata.get("ns") != ns:
-                continue
-            if mem.metadata.get("fact_kind") != "fact":
-                continue
-            if mem.metadata.get(STALE_TAG):
+            if not self._eligible(mem, ns) or not self._fact_identity_matches(
+                    mem.metadata, metadata or {}, verified=verified):
                 continue
             cos = float(
                 np.dot(vec, mem.embedding)
@@ -202,25 +218,37 @@ class FactVersion:
     def _threshold(self, engine: Any, name: str) -> float:
         """Provider-adaptive thresholds (hashing cosine is softer)."""
         value = getattr(self.config, name)
+        if name == "correction_threshold":
+            if value >= 0:
+                return value
+            return 0.60 if engine.embeddings.name == "hashing" else 0.66
         if engine.embeddings.name == "hashing":
-            if name == "correction_threshold":
-                return min(value, 0.60)
             if name == "dedup_threshold":
                 return min(value, 0.90)
-        else:
-            if name == "correction_threshold":
-                # real embeddings: corrected statements rephrase the old one
-                # (e.g. 四季春奶茶 -> 乌龙奶茶) and cosine drops to ~0.66-0.71
-                return min(value, 0.66)
         return value
 
-    def _apply_correction(self, fact: Fact, engine: Any, metadata: Optional[dict] = None):
+    def _apply_correction(self, fact: Fact, engine: Any, metadata: Optional[dict] = None,
+                          source: str = "user"):
         """'其实/不对/更正' -> the newest statement is canonical."""
-        old, cos = self._find_matches(engine, fact, (metadata or {}).get("ns"))
-        if old is not None and cos >= self._threshold(engine, "correction_threshold"):
+        metadata = dict(metadata or {})
+        ns = metadata.get("ns")
+        explicit = metadata.pop("correction_target_id", None)
+        verified = self.config.correction_policy == "verified"
+        if explicit is not None:
+            old = engine.memories.get(explicit) if isinstance(explicit, str) else None
+            if not self._eligible(old, ns) or not self._fact_identity_matches(old.metadata, metadata):
+                return None, True
+            matches = True
+        else:
+            old, cos = self._find_matches(engine, fact, ns, metadata=metadata, verified=verified)
+            matches = old is not None and cos >= self._threshold(engine, "correction_threshold")
+        if matches:
             # the supersede moment: one instant closes the old validity
             # window and opens the new one (v_old.invalid_at == v_new.valid_at)
             ts = now()
+            for key in ("subject_key", "fact_key", "fact_scope"):
+                if old.metadata.get(key):
+                    metadata.setdefault(key, old.metadata[key])
             new = engine.memory_manager.add_memory(
                 text=fact.text,
                 metadata={
@@ -235,9 +263,9 @@ class FactVersion:
                 },
                 tags=["fact", "extracted", "corrected"],
                 importance=0.65,  # corrected facts are deliberately fresh
-                source="user",
+                source=source,
             )
-            self._mark_stale_siblings(engine, old, new, ts)
+            self._mark_stale_siblings(engine, old, new, ts, verified=verified or explicit is not None)
             old.metadata[STALE_TAG] = new.id
             old.metadata[INVALID_AT_KEY] = ts
             if engine.memory_manager.on_upsert is not None:
@@ -247,7 +275,8 @@ class FactVersion:
 
     # ------------------------------------------------------------------ #
     def _mark_stale_siblings(
-        self, engine: Any, old: Any, new: Any, ts: Optional[float] = None
+        self, engine: Any, old: Any, new: Any, ts: Optional[float] = None,
+        *, verified: bool = False,
     ) -> int:
         """Propagate the stale mark across the whole old statement.
 
@@ -282,6 +311,11 @@ class FactVersion:
                 continue
             if mem.metadata.get(STALE_TAG):
                 continue
+            if IDENTITY_KEY in mem.metadata:
+                continue
+            if (not self._fact_identity_matches(mem.metadata, old.metadata, verified=verified)
+                    or not self._fact_identity_matches(mem.metadata, new.metadata)):
+                continue
             emb = mem.embedding
             if emb is None:
                 continue
@@ -302,9 +336,9 @@ class FactVersion:
                     engine.memory_manager.on_upsert(mem)
         return marked
 
-    def _dedup(self, fact: Fact, engine: Any, ns: Optional[str] = None):
+    def _dedup(self, fact: Fact, engine: Any, metadata: dict):
         """Repeat statements collapse onto the existing canonical memory."""
-        old, cos = self._find_matches(engine, fact, ns)
+        old, cos = self._find_matches(engine, fact, metadata.get("ns"), metadata=metadata)
         if old is not None and cos >= self._threshold(engine, "dedup_threshold"):
             return old, False
         return None, True

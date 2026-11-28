@@ -215,12 +215,12 @@ def test_blank_request_is_client_error(make, text):
 def test_batch_runtime_failure_reports_committed_prefix(make, monkeypatch):
     e = make(wal=True)
     c = TestClient(create_app(e), raise_server_exceptions=False)
-    original = e.add
+    original = e.add_result
     def add(text, **kwargs):
         if text == "fail":
             raise RuntimeError("embedding unavailable")
         return original(text, **kwargs)
-    monkeypatch.setattr(e, "add", add)
+    monkeypatch.setattr(e, "add_result", add)
     r = c.post("/memories/batch", json={"memories": [{"text": "good"}, {"text": "fail"}]})
     assert r.status_code == 500
     detail = r.json()["detail"]

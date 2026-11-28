@@ -30,7 +30,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 import httpx
@@ -38,6 +37,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not __package__:
+    sys.path.insert(0, REPO_ROOT)
+from sme.storage.xlock import CrossProcessLockTimeout, xlock
+
 _RAW_PORT = os.environ.get("SME_MCP_PORT", "8000")
 try:
     _PORT = int(_RAW_PORT)
@@ -60,67 +63,87 @@ mcp = MCPServer(
 )
 
 
-def _service_up(timeout: float = 3.0) -> bool:
+def _service_state(timeout: float) -> str:
     try:
         r = httpx.get(f"{BASE_URL}/health", timeout=timeout, **_NO_ENV_PROXY)
-        return r.status_code == 200
+        return "ready" if r.status_code == 200 else "busy"
+    except httpx.ConnectError:
+        return "offline"
     except httpx.HTTPError:
-        return False
-
-
-# 拉起服务的单飞锁：同一 MCP 进程内并发的工具调用（宿主多线程派发）
-# 只允许一个线程进入 spawn 窗口，避免 N 路同时加载本地 embedding 模型
-# 造成内存尖峰；等待就绪的轮询在锁外进行，不互相阻塞。
-_SPAWN_LOCK = threading.Lock()
+        return "busy"
 
 
 def _ensure_service(wait_seconds: float = 90.0) -> None:
-    """服务不在就后台拉起（分离进程，不随 MCP 退出），并等它就绪。
-
-    就绪等待给足模型加载时间（本地 Qwen3 embedding 首载约 10-30s）；
-    服务日志写到系统临时目录 sme_service.log 便于排查拉起失败。
-    超时不静默返回：裸 ConnectError 栈对用户毫无信息量，显式抛
-    RuntimeError 指向日志路径。
-    """
-    if _service_up():
-        return
-    log_path = os.path.join(tempfile.gettempdir(), "sme_service.log")
-    with _SPAWN_LOCK:
-        if _service_up():
-            # 双检：排队等锁期间，前面的线程已经把服务拉起来了
-            return
-        flags = 0
-        popen_kwargs: dict = {}
-        child_env = {**os.environ, "HF_HUB_OFFLINE": "1"}
-        if os.name == "nt":
-            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            # POSIX 侧脱离会话（setsid）：MCP 进程退出/终端关闭不带走服务
-            popen_kwargs["start_new_session"] = True
-        log_fh = open(log_path, "ab")
-        try:
-            subprocess.Popen(
-                [sys.executable, "-m", "sme.api", "--port", str(_PORT)],
-                cwd=REPO_ROOT,
-                creationflags=flags,
-                env=child_env,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                close_fds=True,
-                **popen_kwargs,
-            )
-        finally:
-            # 句柄已被子进程继承，父端可安全关闭
-            log_fh.close()
-    # 等待段在锁外：并发调用各自轮询就绪，不占着 spawn 锁
+    """Start at most one local service per port and report early child failures."""
     deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < deadline:
-        if _service_up():
+
+    def probe() -> str:
+        return _service_state(max(0.01, min(3, deadline - time.monotonic())))
+
+    state = probe()
+    if state == "ready":
+        return
+    if state == "busy":
+        raise ToolError("SME 已监听，但暂未就绪，请稍后重试")
+    if os.environ.get("SME_MCP_AUTO_START", "1").lower() in {"0", "false", "off"}:
+        raise ToolError(f"SME 服务未运行：{BASE_URL}（MCP 自动启动已关闭）")
+    run_dir = os.path.join(tempfile.gettempdir(), "sme-mcp")
+    log_path = os.path.join(run_dir, f"service-{_PORT}.log")
+    try:
+        with xlock(os.path.join(run_dir, f"startup-{_PORT}"),
+                   timeout=max(0, deadline - time.monotonic())):
+            state = probe()
+            if state == "ready":
+                return
+            if state == "busy":
+                raise ToolError("SME 已监听，但暂未就绪，请稍后重试")
+            if time.monotonic() >= deadline:
+                raise ToolError("等待 SME 启动协调超时")
+            child = _spawn_service(log_path)
+            while time.monotonic() < deadline:
+                code = child.poll()
+                if code is not None:
+                    if probe() == "ready":
+                        return  # A separately managed service became ready.
+                    raise ToolError(f"SME 子进程已退出（{code}），日志：{log_path}")
+                if probe() == "ready":
+                    return
+                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+            # Reap only the child we own before releasing the startup lock.
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=2)
+            raise ToolError(f"SME 启动超时，日志：{log_path}")
+    except CrossProcessLockTimeout as exc:
+        if probe() == "ready":
             return
-        time.sleep(1.5)
-    raise RuntimeError(
-        f"记忆服务 {wait_seconds:.0f} 秒内未就绪，请查看 {log_path}"
-    )
+        raise ToolError("其他 MCP 正在启动 SME，请稍后重试") from exc
+    except OSError as exc:
+        raise ToolError(f"无法启动 SME：{exc}") from exc
+
+
+def _spawn_service(log_path: str) -> subprocess.Popen:
+    command = [sys.executable, "-m", "sme.api", "--port", str(_PORT)]
+    config_path = os.environ.get("SME_CONFIG_PATH")
+    if config_path:
+        command += ["--config", os.path.abspath(config_path)]
+    flags = 0
+    popen_kwargs: dict = {}
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+    with open(log_path, "ab") as log_fh:
+        return subprocess.Popen(
+            command, cwd=REPO_ROOT, creationflags=flags,
+            env={**os.environ, "HF_HUB_OFFLINE": "1"},
+            stdout=log_fh, stderr=subprocess.STDOUT, close_fds=True,
+            **popen_kwargs,
+        )
 
 
 def _api(method: str, path: str, payload: dict | None = None) -> dict:
@@ -141,6 +164,8 @@ def remember(
     importance: float = 0.5,
     ns: str | None = None,
     conversation_id: str | None = None,
+    source: str = "session",
+    identity_subjects: dict | None = None,
 ) -> str:
     """写入一条长期记忆。用于：用户偏好/要求、项目决策、重要发现、工作流约定。
 
@@ -150,17 +175,51 @@ def remember(
         importance: 0.3-0.9，用户明确要求/核心决策用高值
         ns: 可选命名空间（多 agent/多项目隔离）。传入后本条记忆只对
             同 ns 的检索可见；不传 = 全局共享（默认，与 v1 行为一致）
+        source: 内容来源，默认 session 保持兼容；助手自述显式传 assistant，
+            用户发言传 user。来源不等于事实主语。
+        identity_subjects: 宿主确认的主体引用映射，可选。说话者用 speaker，
+            候选用 candidates，不要从历史原文中猜造标识。
     """
     payload: dict = {
-        "text": text, "tags": tags or [], "importance": importance, "source": "session",
+        "text": text, "tags": tags or [], "importance": importance, "source": source,
     }
     if ns is not None:
         payload["ns"] = ns
     if conversation_id is not None:
         payload["conversation_id"] = conversation_id
+    if identity_subjects is not None:
+        payload["metadata"] = {"identity_subjects": identity_subjects}
     d = _api("POST", "/memories", payload)
-    mid = d.get("id") or d.get("memory", {}).get("id", "?")
+    if d.get("stored") is False or d.get("status") == "skipped":
+        reason = {
+            "assistant_storage_disabled": "助手发言存储未开启",
+            "question_not_stored": "问题未作为普通记忆保存",
+            "no_facts": "没有可保存的事实（可能被提取策略过滤）",
+        }.get(d.get("reason"), d.get("reason") or "写入被跳过")
+        effect = "；问答对已保存" if d.get("effects", {}).get("qapair_saved") else ""
+        return f"未保存普通记忆：{reason}{effect}"
+    mid = d.get("id") or (d.get("memory") or {}).get("id", "?")
+    if not mid or mid == "?":
+        raise ToolError("SME returned no stored memory ID")
+    if "stored" not in d:
+        # Older servers returned placeholder IDs on skips. Verify existence
+        # instead of claiming success from an unverified legacy response.
+        try:
+            existing = _api("GET", f"/memories/{mid}")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise ToolError("SME 未确认记忆入库；旧服务可能返回了占位 ID，请检查配置或升级服务") from None
+            raise
+        if existing.get("id") != mid:
+            raise ToolError("SME 未确认记忆入库：返回的 ID 无法核对")
+    identity = d.get("effects", {}).get("identity")
+    if identity:
+        pending = identity.get("pending", [])
+        suffix = f"，待确认片段 {pending}" if pending else ""
+        return f"原文已保存 [{mid}]，提取状态 {identity['extraction']}{suffix}"
     n = _api("GET", "/stats").get("memories", {}).get("total", "?")
+    if d.get("status") == "reused":
+        return f"已复用已有记忆 [{mid}]（库内共 {n} 条）"
     return f"已记住 [{mid}]（库内共 {n} 条）：{text[:80]}"
 
 

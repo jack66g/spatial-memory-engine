@@ -43,18 +43,20 @@ under shallow noisy edges. The legacy BFS survives as the control path
 from __future__ import annotations
 
 import math
+import re
 import threading
 import weakref
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 import numpy as np
 
 from sme.config import RetrievalConfig
 from sme.models import RegionHit, SearchHit
+from sme.modules.identity import IDENTITY_KEY
 from sme.retrieval.ranking import MemoryRanker
-from sme.utils import now, tokenize
+from sme.utils import cosine_similarity, now, tokenize
 
 WEIGHTED = "weighted"
 MINMAX = "minmax"
@@ -302,7 +304,8 @@ class TwoStageRetriever:
 
     # ------------------------------------------------------------------ #
     def search(self, engine: object, query: SearchQuery,
-               query_vector: Optional[np.ndarray] = None) -> list[SearchHit]:
+               query_vector: Optional[np.ndarray] = None,
+               *, output_k: int | None = None) -> list[SearchHit]:
         """Two-stage search: regions first, then memories inside them."""
         ref = now()
         self.warm_keywords(engine)
@@ -469,13 +472,24 @@ class TwoStageRetriever:
             )
 
         scored.sort(key=lambda hit: hit.score, reverse=True)
+        if self.config.min_similarity > -1:
+            scored = [h for h in scored if self.passes_similarity(query, query_vec, h.memory)]
         top = scored[: query.top_k]
         # graph expansion: pull in memories that are graph-related to the
         # hits even when their embeddings are far from the query (P0)
         if query.graph_expand > 0 and engine.graph.edges:
-            top = self._graph_expand(
-                engine, query, top, scored, query_vec, region_scores, ref
-            )
+            if output_k is not None and output_k < query.top_k:
+                expansion_query = replace(query, top_k=output_k)
+                expanded = self._graph_expand(
+                    engine, expansion_query, top[:output_k], scored, query_vec, region_scores, ref,
+                )
+                additions = {hit.memory.id: hit for hit in expanded if hit.graph_expanded}
+                if additions:
+                    top = [hit for hit in top if hit.memory.id not in additions]
+                    top.extend(additions.values())
+                    top.sort(key=lambda hit: hit.score, reverse=True)
+            else:
+                top = self._graph_expand(engine, query, top, scored, query_vec, region_scores, ref)
         # compute the transparent breakdown only for the final top-k
         for hit in top:
             _, breakdown = self.ranker.score(
@@ -496,6 +510,20 @@ class TwoStageRetriever:
                 breakdown.final *= self.config.summary_penalty
             hit.breakdown = breakdown
         return top
+
+    def passes_similarity(self, query: SearchQuery, vec: np.ndarray, memory: object) -> bool:
+        floor = self.config.min_similarity
+        if floor <= -1:
+            return True
+        if memory.embedding is not None and cosine_similarity(vec, memory.embedding) >= floor:
+            return True
+        identifier = query.text.strip()
+        if (self.config.similarity_policy != "exact_identifier" or self.config.keyword_weight <= 0
+                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*[-_][A-Za-z0-9_-]+", identifier)
+                or not any(c.isdigit() for c in identifier)):
+            return False
+        return re.search(r"(?<![A-Za-z0-9_-])" + re.escape(identifier) + r"(?![A-Za-z0-9_-])",
+                         memory.text, flags=re.IGNORECASE) is not None
 
     # ------------------------------------------------------------------ #
     def _graph_expand(
@@ -558,8 +586,8 @@ class TwoStageRetriever:
                     if nb in seen or nb not in engine.memories:
                         continue
                     nb_memory = engine.memories[nb]
-                    if nb_memory.archived and not query.include_archived:
-                        # archived nodes neither surface nor relay the chain
+                    if not self.visible(engine, nb_memory, query):
+                        # Ineligible nodes cannot relay the chain.
                         seen.add(nb)
                         continue
                     seen.add(nb)
@@ -619,8 +647,11 @@ class TwoStageRetriever:
                     keyword_score=round(keyword_score, 4),
                     vector_score=round(vector_score, 4),
                     metadata_match=meta_score > 0,
+                    graph_expanded=True,
                 )
             )
+        if self.config.min_similarity > -1:
+            hits = [h for h in hits if self.passes_similarity(query, query_vec, h.memory)]
         if not hits:
             return scored[: query.top_k]
         hits.sort(key=lambda hit: hit.score, reverse=True)
@@ -765,8 +796,11 @@ class TwoStageRetriever:
                     keyword_score=round(keyword_score, 4),
                     vector_score=round(vector_score, 4),
                     metadata_match=meta_score > 0,
+                    graph_expanded=True,
                 )
             )
+        if self.config.min_similarity > -1:
+            hits = [h for h in hits if self.passes_similarity(query, query_vec, h.memory)]
         if not hits:
             return scored[: query.top_k]
         hits.sort(key=lambda hit: hit.score, reverse=True)
@@ -800,8 +834,7 @@ class TwoStageRetriever:
                     if len(nodes) >= _PPR_NODE_CAP:
                         break
                     nb_memory = engine.memories[nb]
-                    if nb_memory.archived and not query.include_archived:
-                        # archived nodes neither surface nor relay the walk
+                    if not TwoStageRetriever.visible(engine, nb_memory, query):
                         seen.add(nb)
                         continue
                     seen.add(nb)
@@ -988,6 +1021,13 @@ class TwoStageRetriever:
     @staticmethod
     def _metadata_matches(memory, filters: dict[str, Any]) -> bool:
         for key, value in filters.items():
+            if key == "subject_key" and IDENTITY_KEY in memory.metadata:
+                subjects = {item["subject_key"] for item in memory.metadata[IDENTITY_KEY]["facts"]
+                            if item.get("subject_key")}
+                values = value if isinstance(value, (list, set, tuple)) else [value]
+                if not any(isinstance(entry, str) and entry in subjects for entry in values):
+                    return False
+                continue
             if key not in memory.metadata:
                 return False
             if isinstance(value, (list, set, tuple)):

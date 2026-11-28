@@ -155,6 +155,32 @@ class Memory:
 # --------------------------------------------------------------------------- #
 # Spatial structures
 # --------------------------------------------------------------------------- #
+class MemoryWriteSkippedWarning(UserWarning):
+    """Legacy add() returned a placeholder; use add_result() for write status."""
+
+
+@dataclass
+class WriteResult:
+    """Outcome of one logical write, separate from persisted Memory fields."""
+
+    status: str  # stored | reused | skipped
+    memory: Optional[Memory] = None
+    reason: Optional[str] = None
+    memory_ids: list[str] = field(default_factory=list)
+    effects: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def stored(self) -> bool:
+        """The primary ID refers to a real new or existing memory."""
+        return self.memory is not None and self.status in ("stored", "reused")
+
+    def to_dict(self, include_memory: bool = True) -> dict[str, Any]:
+        out = (self.memory.to_dict() if include_memory else {"id": self.memory.id}) if self.stored else {"id": None}
+        out.update(status=self.status, stored=self.stored, reason=self.reason,
+                   memory_ids=list(self.memory_ids), effects=dict(self.effects))
+        return out
+
+
 @dataclass
 class Region:
     """A density-based region of the spatial memory space.
@@ -356,6 +382,7 @@ class SearchHit:
     keyword_score: float = 0.0
     vector_score: float = 0.0
     metadata_match: bool = True
+    graph_expanded: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self, include_embedding: bool = False) -> dict[str, Any]:
         d = self.memory.to_dict(include_embedding=include_embedding)

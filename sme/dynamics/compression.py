@@ -16,6 +16,7 @@ from sme.config import CompressionConfig
 from sme.llm import LLMClient
 from sme.modules.namespaces import NS_KEY
 from sme.utils import age_days, now
+from sme.modules.identity import IDENTITY_KEY
 
 
 class CompressionEngine:
@@ -43,6 +44,7 @@ class CompressionEngine:
                 if mid in engine.memories
                 and not engine.memories[mid].archived
                 and engine.memories[mid].source != "summary"
+                and IDENTITY_KEY not in engine.memories[mid].metadata
                 and age_days(engine.memories[mid].last_hit) >= self.config.age_days_threshold
             ]
             # 按命名空间分桶：压缩摘要不得跨 ns 混装（同融合的理由）
